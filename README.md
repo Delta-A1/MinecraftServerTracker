@@ -9,7 +9,7 @@ Windows용 Minecraft Java Edition 다중 서버 추적기입니다. 서버 목�
 - 접속자·최근 종료자·과거 접속 기록과 스킨 표시
 - 추적 플레이어 및 서버 상태 알림
 - 한국어/영어, 밝은/어두운 테마, 축소 모드
-- GitHub Releases 기반 자동 업데이트와 SHA-256 검증
+- GitHub Releases 새 버전 확인과 공식 다운로드 페이지 연결
 - 설정과 기록을 `%APPDATA%\Delta Technology\Minecraft Server Tracker`에 저장
 
 ## 실행
@@ -34,6 +34,6 @@ cmake --build build --config Release
 - 서버 시작 전에 접속한 플레이어의 정확한 최초 접속 시각은 측정할 수 없습니다.
 - 현재 공개판 실행 파일에는 Authenticode 코드 서명이 적용되지 않았습니다.
 
-## 자동 업데이트
+## 업데이트 확인
 
-정식 GitHub Release에 정확히 `MinecraftServerTracker.exe`라는 이름으로 실행 파일을 첨부해야 합니다. 앱은 GitHub가 제공하는 SHA-256 digest를 검증한 뒤에만 업데이트를 설치합니다.
+앱은 시작할 때 정식 GitHub Release의 버전 정보만 확인합니다. 새 버전이 있으면 메인 창의 설정 버튼 왼쪽에 `업데이트` 버튼이 나타나며, 클릭하면 공식 Release 페이지가 기본 브라우저에서 열립니다. 앱이 실행 파일을 직접 내려받거나 교체하지 않습니다.

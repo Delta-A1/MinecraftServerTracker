@@ -57,6 +57,7 @@ constexpr int kCompactOverlayWidth = 360;
 constexpr int kHeaderHeight = 44;
 constexpr int kCardHeight = 126;
 constexpr int kCompactCardHeight = 42;
+constexpr UINT_PTR kStateClockTimerId = 88;
 
 constexpr int ID_LIST = 100;
 constexpr int ID_NAME = 101;
@@ -91,10 +92,7 @@ constexpr int ID_CREDITS_TITLE = 129;
 constexpr int ID_CREDITS_TEXT = 130;
 constexpr int ID_SHOW_TASKBAR_ICON = 131;
 constexpr int ID_HISTORY_LIST = 132;
-constexpr int ID_GITHUB_REPO = 133;
-constexpr int ID_AUTO_UPDATE = 134;
-constexpr int ID_CHECK_UPDATE = 135;
-constexpr int ID_UPDATE_STATUS = 136;
+constexpr int ID_UPDATE_INFO = 133;
 constexpr int IDI_APP_ICON = 1;
 constexpr int IDR_CREDITS_BACKGROUND = 2;
 constexpr UINT WM_TRACKED_JOIN = WM_APP + 2;
@@ -118,19 +116,23 @@ struct Settings {
     int soundStyle = 0;
     int theme = 0; // 0 = dark, 1 = light
     bool showTaskbarIcon = true;
-    std::string githubRepo = "Delta-A1/MinecraftServerTracker";
-    bool autoUpdate = false;
 };
 
-constexpr char kAppVersion[] = "1.0.0";
+constexpr char kAppVersion[] = "1.1.0";
+constexpr wchar_t kLatestReleaseUrl[] = L"https://github.com/Delta-A1/MinecraftServerTracker/releases/latest";
 
 struct UpdateResult {
     std::wstring message;
-    bool restartForInstall = false;
+    bool updateAvailable = false;
+    std::wstring releaseUrl;
 };
 
 struct Status {
     bool online = false;
+    bool endpointReachable = false;
+    bool estimatedOnline = false;
+    std::time_t stateSince = 0;
+    bool stateObservedAtStartup = true;
     std::string detail = "Checking server...";
     std::string motd;
     int players = 0;
@@ -197,6 +199,8 @@ std::mutex g_dataMutex;
 std::atomic_bool g_running(true);
 std::atomic_bool g_refreshRequested(true);
 std::atomic_bool g_updateChecking(false);
+bool g_updateAvailable = false;
+std::wstring g_updateReleaseUrl;
 HWND g_overlay = nullptr;
 HWND g_settingsWindow = nullptr;
 std::vector<Server> g_draftServers;
@@ -490,9 +494,6 @@ Settings loadSettings() {
     result.soundStyle = std::clamp(iniNumber(values, "notification_sound", 0), 0, 4);
     result.theme = std::clamp(iniNumber(values, "theme", 0), 0, 1);
     result.showTaskbarIcon = iniNumber(values, "show_taskbar_icon", 1) != 0;
-    const auto githubRepo = values.find("github_repo");
-    if (githubRepo != values.end()) result.githubRepo = githubRepo->second;
-    result.autoUpdate = iniNumber(values, "auto_update", 0) != 0;
     const auto tracked = values.find("tracked_users");
     if (tracked != values.end()) {
         size_t start = 0;
@@ -530,8 +531,6 @@ void saveSettings() {
     file << "notification_sound=" << snapshot.soundStyle << "\n";
     file << "theme=" << snapshot.theme << "\n";
     file << "show_taskbar_icon=" << (snapshot.showTaskbarIcon ? 1 : 0) << "\n";
-    file << "github_repo=" << snapshot.githubRepo << "\n";
-    file << "auto_update=" << (snapshot.autoUpdate ? 1 : 0) << "\n";
     file << "tracked_users="; for (size_t i = 0; i < snapshot.trackedUsers.size(); ++i) { if (i) file << ','; file << snapshot.trackedUsers[i]; } file << "\n";
     file << "server_count=" << snapshot.servers.size() << "\n";
     for (size_t i = 0; i < snapshot.servers.size(); ++i) {
@@ -700,7 +699,7 @@ std::vector<unsigned char> downloadHttps(const std::wstring& host, const std::ws
     return bytes;
 }
 
-std::vector<unsigned char> downloadUrl(const std::wstring& url, const wchar_t* headers = nullptr) {
+std::vector<unsigned char> downloadTextUrl(const std::wstring& url, const wchar_t* headers = nullptr) {
     URL_COMPONENTS parts{}; parts.dwStructSize = sizeof(parts); parts.dwHostNameLength = static_cast<DWORD>(-1); parts.dwUrlPathLength = static_cast<DWORD>(-1); parts.dwExtraInfoLength = static_cast<DWORD>(-1);
     if (!WinHttpCrackUrl(url.c_str(), 0, 0, &parts) || parts.nScheme != INTERNET_SCHEME_HTTPS) return {};
     const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
@@ -714,7 +713,7 @@ std::vector<unsigned char> downloadUrl(const std::wstring& url, const wchar_t* h
         DWORD status = 0, statusSize = sizeof(status); WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &statusSize, WINHTTP_NO_HEADER_INDEX);
         if (status == 200) {
             DWORD available = 0;
-            while (bytes.size() < 100 * 1024 * 1024 && WinHttpQueryDataAvailable(request, &available) && available > 0) {
+            while (bytes.size() < 1024 * 1024 && WinHttpQueryDataAvailable(request, &available) && available > 0) {
                 const size_t start = bytes.size(); bytes.resize(start + available); DWORD read = 0;
                 if (!WinHttpReadData(request, bytes.data() + start, available, &read)) { bytes.clear(); break; }
                 bytes.resize(start + read);
@@ -723,14 +722,6 @@ std::vector<unsigned char> downloadUrl(const std::wstring& url, const wchar_t* h
     }
     if (request) WinHttpCloseHandle(request); if (connection) WinHttpCloseHandle(connection); if (session) WinHttpCloseHandle(session);
     return bytes;
-}
-
-std::string sha256Hex(const std::vector<unsigned char>& bytes) {
-    HCRYPTPROV provider = 0; HCRYPTHASH hash = 0;
-    if (!CryptAcquireContextW(&provider, nullptr, nullptr, PROV_RSA_AES, CRYPT_VERIFYCONTEXT) || !CryptCreateHash(provider, CALG_SHA_256, 0, 0, &hash) || !CryptHashData(hash, bytes.data(), static_cast<DWORD>(bytes.size()), 0)) { if (hash) CryptDestroyHash(hash); if (provider) CryptReleaseContext(provider, 0); return {}; }
-    BYTE digest[32]{}; DWORD size = sizeof(digest); std::string result;
-    if (CryptGetHashParam(hash, HP_HASHVAL, digest, &size, 0)) { static const char hex[] = "0123456789abcdef"; result.reserve(size * 2); for (DWORD i = 0; i < size; ++i) { result.push_back(hex[digest[i] >> 4]); result.push_back(hex[digest[i] & 15]); } }
-    CryptDestroyHash(hash); CryptReleaseContext(provider, 0); return result;
 }
 
 std::vector<int> versionParts(const std::string& version) {
@@ -744,44 +735,18 @@ bool isNewerVersion(const std::string& candidate) {
     return next > current;
 }
 
-bool launchUpdateReplacement(const std::filesystem::path& downloaded) {
-    wchar_t executable[MAX_PATH]{}; if (!GetModuleFileNameW(nullptr, executable, ARRAYSIZE(executable))) return false;
-    const std::filesystem::path script = settingsFilePath().parent_path() / L"apply_update.cmd";
-    std::ofstream file(script, std::ios::binary | std::ios::trunc);
-    file << "@echo off\r\nchcp 65001>nul\r\n:wait\r\ntasklist /FI \"PID eq " << GetCurrentProcessId() << "\" 2>NUL | find \"" << GetCurrentProcessId() << "\" >NUL\r\nif not errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)\r\ncopy /Y \"" << toUtf8(downloaded.wstring()) << "\" \"" << toUtf8(executable) << "\" >NUL\r\nif errorlevel 1 (timeout /t 1 /nobreak >NUL & goto wait)\r\nstart \"\" \"" << toUtf8(executable) << "\"\r\ndel \"%~f0\"\r\n";
-    file.close();
-    wchar_t command[MAX_PATH * 3]{}; StringCchPrintfW(command, ARRAYSIZE(command), L"cmd.exe /d /c \"\"%s\"\"", script.c_str());
-    STARTUPINFOW startup{sizeof(startup)}; PROCESS_INFORMATION process{};
-    const BOOL launched = CreateProcessW(nullptr, command, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process);
-    if (launched) { CloseHandle(process.hThread); CloseHandle(process.hProcess); }
-    return launched == TRUE;
-}
-
-void startGitHubUpdate(const std::string& repository) {
+void startGitHubUpdateCheck() {
     if (g_updateChecking.exchange(true)) return;
-    std::thread([repository] {
-        auto finish = [](const std::wstring& message, bool restart = false) { g_updateChecking = false; if (IsWindow(g_overlay)) PostMessageW(g_overlay, WM_UPDATE_RESULT, 0, reinterpret_cast<LPARAM>(new UpdateResult{message, restart})); };
-        if (repository.empty() || repository.find('/') == std::string::npos || repository.find("..") != std::string::npos) { finish(L"GitHub 저장소를 owner/repository 형식으로 입력하세요."); return; }
-        const std::wstring api = L"https://api.github.com/repos/" + toWide(repository) + L"/releases/latest";
-        const std::vector<unsigned char> response = downloadUrl(api, L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
+    std::thread([] {
+        auto finish = [](const std::wstring& message, bool available = false, const std::wstring& url = L"") { g_updateChecking = false; if (IsWindow(g_overlay)) PostMessageW(g_overlay, WM_UPDATE_RESULT, 0, reinterpret_cast<LPARAM>(new UpdateResult{message, available, url})); };
+        const std::wstring api = L"https://api.github.com/repos/Delta-A1/MinecraftServerTracker/releases/latest";
+        const std::vector<unsigned char> response = downloadTextUrl(api, L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
         if (response.empty()) { finish(L"GitHub 릴리스 정보를 가져오지 못했습니다."); return; }
         const std::string json(response.begin(), response.end()); const std::string tag = jsonString(json, "tag_name");
         if (tag.empty()) { finish(L"최신 릴리스 버전을 확인할 수 없습니다."); return; }
         if (!isNewerVersion(tag)) { finish(L"현재 최신 버전을 사용하고 있습니다. (" + toWide(tag) + L")"); return; }
-        size_t assetName = std::string::npos, nameSearch = 0;
-        while ((nameSearch = json.find("\"name\"", nameSearch)) != std::string::npos) { if (jsonString(json.substr(nameSearch), "name") == "MinecraftServerTracker.exe") { assetName = nameSearch; break; } nameSearch += 6; }
-        if (assetName == std::string::npos) { finish(L"릴리스에 MinecraftServerTracker.exe 파일이 없습니다."); return; }
-        const size_t objectStart = json.rfind('{', assetName); size_t objectEnd = std::string::npos; int depth = 0; bool quoted = false, escaped = false;
-        if (objectStart != std::string::npos) for (size_t i = objectStart; i < json.size(); ++i) { const char character = json[i]; if (escaped) { escaped = false; continue; } if (quoted && character == '\\') { escaped = true; continue; } if (character == '"') { quoted = !quoted; continue; } if (quoted) continue; if (character == '{') ++depth; else if (character == '}' && --depth == 0) { objectEnd = i; break; } }
-        if (objectStart == std::string::npos || objectEnd == std::string::npos) { finish(L"릴리스 파일 정보를 해석하지 못했습니다."); return; }
-        const std::string asset = json.substr(objectStart, objectEnd - objectStart + 1); const std::string url = jsonString(asset, "browser_download_url"); const std::string digest = jsonString(asset, "digest");
-        if (url.empty() || digest.rfind("sha256:", 0) != 0) { finish(L"안전한 업데이트에 필요한 SHA-256 정보가 없습니다."); return; }
-        const std::vector<unsigned char> executable = downloadUrl(toWide(url));
-        if (executable.empty() || sha256Hex(executable) != digest.substr(7)) { finish(L"업데이트 파일의 SHA-256 검증에 실패했습니다."); return; }
-        const std::filesystem::path updateDirectory = settingsFilePath().parent_path() / L"update"; std::error_code error; std::filesystem::create_directories(updateDirectory, error);
-        const std::filesystem::path updateFile = updateDirectory / L"MinecraftServerTracker.update.exe"; std::ofstream output(updateFile, std::ios::binary | std::ios::trunc); output.write(reinterpret_cast<const char*>(executable.data()), executable.size()); output.close();
-        if (!output || !launchUpdateReplacement(updateFile)) { finish(L"업데이트 설치 프로그램을 시작하지 못했습니다."); return; }
-        finish(L"업데이트를 설치하기 위해 프로그램을 다시 시작합니다. (" + toWide(tag) + L")", true);
+        const std::string releaseUrl = jsonString(json, "html_url");
+        finish(L"새 버전을 사용할 수 있습니다. (" + toWide(tag) + L")", true, releaseUrl.empty() ? kLatestReleaseUrl : toWide(releaseUrl));
     }).detach();
 }
 
@@ -819,6 +784,43 @@ std::vector<unsigned char> jsonFavicon(const std::string& json) {
 
 // 0 = regular Java status ping, 1 = legacy FML (1.7-1.12),
 // 2 = FML2 (Forge 1.13 and newer).
+bool isServerPortReachable(const Server& server, int timeoutMs = 750) {
+    addrinfo hints{};
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    addrinfo* addresses = nullptr;
+    if (getaddrinfo(server.host.c_str(), std::to_string(server.port).c_str(), &hints, &addresses) != 0) return false;
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+    bool reachable = false;
+    for (addrinfo* address = addresses; address && !reachable; address = address->ai_next) {
+        SOCKET probe = ::socket(address->ai_family, address->ai_socktype, address->ai_protocol);
+        if (probe == INVALID_SOCKET) continue;
+        u_long nonBlocking = 1;
+        if (ioctlsocket(probe, FIONBIO, &nonBlocking) != 0) { closesocket(probe); continue; }
+
+        const int connected = connect(probe, address->ai_addr, static_cast<int>(address->ai_addrlen));
+        if (connected == 0) reachable = true;
+        else if (WSAGetLastError() == WSAEWOULDBLOCK || WSAGetLastError() == WSAEINPROGRESS) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            if (remaining > 0) {
+                fd_set writable{}, failed{};
+                FD_ZERO(&writable); FD_ZERO(&failed);
+                FD_SET(probe, &writable); FD_SET(probe, &failed);
+                timeval wait{static_cast<long>(remaining / 1000), static_cast<long>((remaining % 1000) * 1000)};
+                if (select(0, nullptr, &writable, &failed, &wait) > 0 && FD_ISSET(probe, &writable)) {
+                    int socketError = 0; int errorSize = sizeof(socketError);
+                    reachable = getsockopt(probe, SOL_SOCKET, SO_ERROR, reinterpret_cast<char*>(&socketError), &errorSize) == 0 && socketError == 0;
+                }
+            }
+        }
+        closesocket(probe);
+        if (std::chrono::steady_clock::now() >= deadline) break;
+    }
+    freeaddrinfo(addresses);
+    return reachable;
+}
+
 Status queryServer(const Server& server, int forgeProbe = 0) {
     Status status;
     addrinfo hints{};
@@ -843,6 +845,7 @@ Status queryServer(const Server& server, int forgeProbe = 0) {
     }
     freeaddrinfo(addresses);
     if (socket == INVALID_SOCKET) { status.detail = "Offline or unreachable"; return status; }
+    status.endpointReachable = true;
 
     const auto started = std::chrono::steady_clock::now();
     std::vector<uint8_t> handshake{0};
@@ -1354,10 +1357,7 @@ void showSettingsTab(HWND window, int tabIndex) {
     ShowWindow(GetDlgItem(window, ID_SHOW_TASKBAR_ICON), tabIndex == 5 ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, ID_CREDITS_TITLE), tabIndex == 6 ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(window, ID_CREDITS_TEXT), tabIndex == 6 ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, ID_GITHUB_REPO), tabIndex == 6 ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, ID_AUTO_UPDATE), tabIndex == 6 ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, ID_CHECK_UPDATE), tabIndex == 6 ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(window, ID_UPDATE_STATUS), tabIndex == 6 ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(window, ID_UPDATE_INFO), tabIndex == 6 ? SW_SHOW : SW_HIDE);
     if (tabIndex == 1) refreshTrackedList(window);
     InvalidateRect(window, nullptr, TRUE);
 }
@@ -1413,13 +1413,9 @@ LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         SendMessageW(theme, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(localize(L"밝은 테마", L"Light")));
         HWND showTaskbarIcon = CreateWindowW(L"BUTTON", localize(L"작업 표시줄에 아이콘 표시", L"Show icon on the taskbar"), WS_CHILD | BS_AUTOCHECKBOX, 25, 145, 300, 24, window, reinterpret_cast<HMENU>(ID_SHOW_TASKBAR_ICON), nullptr, nullptr);
         CreateWindowW(L"STATIC", localize(L"크레딧", L"Credits"), WS_CHILD, 25, 70, 380, 26, window, reinterpret_cast<HMENU>(ID_CREDITS_TITLE), nullptr, nullptr);
-        CreateWindowW(L"STATIC", L"Delta Technology 제작\r\n마인크래프트 서버 추적기\r\n공개판 v1.0\r\n\r\n히어로 레드와 불꽃단 여러분께\r\n무한한 감사를 표합니다.", WS_CHILD | SS_LEFT, 25, 108, 380, 140, window, reinterpret_cast<HMENU>(ID_CREDITS_TEXT), nullptr, nullptr);
-        HWND githubRepo = CreateWindowW(L"EDIT", L"", WS_CHILD | WS_BORDER | ES_AUTOHSCROLL, 25, 260, 250, 24, window, reinterpret_cast<HMENU>(ID_GITHUB_REPO), nullptr, nullptr);
-        SendMessageW(githubRepo, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(L"GitHub owner/repository"));
-        HWND autoUpdate = CreateWindowW(L"BUTTON", localize(L"시작할 때 자동 업데이트", L"Automatically update at startup"), WS_CHILD | BS_AUTOCHECKBOX, 25, 292, 250, 24, window, reinterpret_cast<HMENU>(ID_AUTO_UPDATE), nullptr, nullptr);
-        CreateWindowW(L"BUTTON", localize(L"지금 확인", L"Check now"), WS_CHILD, 285, 258, 130, 28, window, reinterpret_cast<HMENU>(ID_CHECK_UPDATE), nullptr, nullptr);
-        CreateWindowW(L"STATIC", localize(L"현재 버전: 1.0.0", L"Current version: 1.0.0"), WS_CHILD, 25, 322, 390, 38, window, reinterpret_cast<HMENU>(ID_UPDATE_STATUS), nullptr, nullptr);
-        { std::lock_guard<std::mutex> lock(g_dataMutex); SendMessageW(enabled, BM_SETCHECK, g_settings.notificationsEnabled ? BST_CHECKED : BST_UNCHECKED, 0); SendMessageW(serverAlert, BM_SETCHECK, g_settings.serverStatusNotifications ? BST_CHECKED : BST_UNCHECKED, 0); SendMessageW(sound, CB_SETCURSEL, g_settings.soundStyle, 0); setControlText(refresh, std::to_string(g_settings.refreshMs)); SendMessageW(theme, CB_SETCURSEL, g_settings.theme, 0); SendMessageW(showTaskbarIcon, BM_SETCHECK, g_settings.showTaskbarIcon ? BST_CHECKED : BST_UNCHECKED, 0); setControlText(githubRepo, g_settings.githubRepo); SendMessageW(autoUpdate, BM_SETCHECK, g_settings.autoUpdate ? BST_CHECKED : BST_UNCHECKED, 0); g_settingsThemePreview = g_settings.theme; }
+        CreateWindowW(L"STATIC", L"Delta Technology 제작\r\n마인크래프트 서버 추적기\r\n공개판 v1.1.0\r\n\r\n히어로 레드와 불꽃단 여러분께\r\n무한한 감사를 표합니다.", WS_CHILD | SS_LEFT, 25, 108, 380, 140, window, reinterpret_cast<HMENU>(ID_CREDITS_TEXT), nullptr, nullptr);
+        CreateWindowW(L"STATIC", localize(L"현재 버전: 1.1.0\r\n새 버전이 있으면 메인 창에 업데이트 버튼이 표시됩니다.", L"Current version: 1.1.0\r\nAn Update button appears in the main window when a new release is available."), WS_CHILD, 25, 260, 390, 60, window, reinterpret_cast<HMENU>(ID_UPDATE_INFO), nullptr, nullptr);
+        { std::lock_guard<std::mutex> lock(g_dataMutex); SendMessageW(enabled, BM_SETCHECK, g_settings.notificationsEnabled ? BST_CHECKED : BST_UNCHECKED, 0); SendMessageW(serverAlert, BM_SETCHECK, g_settings.serverStatusNotifications ? BST_CHECKED : BST_UNCHECKED, 0); SendMessageW(sound, CB_SETCURSEL, g_settings.soundStyle, 0); setControlText(refresh, std::to_string(g_settings.refreshMs)); SendMessageW(theme, CB_SETCURSEL, g_settings.theme, 0); SendMessageW(showTaskbarIcon, BM_SETCHECK, g_settings.showTaskbarIcon ? BST_CHECKED : BST_UNCHECKED, 0); g_settingsThemePreview = g_settings.theme; }
         CreateWindowW(L"BUTTON", localize(L"저장", L"Save"), WS_CHILD | WS_VISIBLE, 330, 415, 95, 28, window, reinterpret_cast<HMENU>(ID_SAVE), nullptr, nullptr);
         refreshDraftList(window);
         showSettingsTab(window, 0);
@@ -1457,12 +1453,6 @@ LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         const int id = LOWORD(wParam);
         const int selected = static_cast<int>(SendMessageW(GetDlgItem(window, ID_LIST), LB_GETCURSEL, 0, 0));
         if (id == ID_THEME_COMBO && HIWORD(wParam) == CBN_SELCHANGE) { g_settingsThemePreview = static_cast<int>(SendMessageW(GetDlgItem(window, ID_THEME_COMBO), CB_GETCURSEL, 0, 0)); InvalidateRect(window, nullptr, TRUE); return 0; }
-        if (id == ID_CHECK_UPDATE) {
-            const std::string repository = getControlText(GetDlgItem(window, ID_GITHUB_REPO));
-            SetWindowTextW(GetDlgItem(window, ID_UPDATE_STATUS), localize(L"GitHub에서 업데이트를 확인하는 중...", L"Checking GitHub for updates..."));
-            startGitHubUpdate(repository);
-            return 0;
-        }
         if (id == ID_LIST && HIWORD(wParam) == LBN_SELCHANGE) { loadSelectedServer(window); return 0; }
         if (id == ID_TRACK_ADD) {
             const std::string name = getControlText(GetDlgItem(window, ID_TRACK_INPUT));
@@ -1494,8 +1484,6 @@ LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         if (id == ID_SAVE) {
             const bool korean = SendMessageW(GetDlgItem(window, ID_LANGUAGE_COMBO), CB_GETCURSEL, 0, 0) != 1;
             const bool showTaskbarIcon = SendMessageW(GetDlgItem(window, ID_SHOW_TASKBAR_ICON), BM_GETCHECK, 0, 0) == BST_CHECKED;
-            const std::string githubRepo = getControlText(GetDlgItem(window, ID_GITHUB_REPO));
-            const bool autoUpdate = SendMessageW(GetDlgItem(window, ID_AUTO_UPDATE), BM_GETCHECK, 0, 0) == BST_CHECKED;
             int refreshMs = 3000; try { refreshMs = std::max(1000, std::stoi(getControlText(GetDlgItem(window, ID_REFRESH)))); } catch (...) {}
             { std::lock_guard<std::mutex> lock(g_dataMutex);
                 const std::vector<Server> previousServers = g_settings.servers;
@@ -1529,7 +1517,7 @@ LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
                     if (old < previousForgeCompleted.size()) preservedForgeCompleted[next] = previousForgeCompleted[old];
                     if (old < previousInvalidResponses.size()) preservedInvalidResponses[next] = previousInvalidResponses[old];
                 }
-                g_settings.servers = g_draftServers; g_settings.korean = korean; g_settings.refreshMs = refreshMs; g_settings.notificationsEnabled = SendMessageW(GetDlgItem(window, ID_NOTIFY_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED; g_settings.serverStatusNotifications = SendMessageW(GetDlgItem(window, ID_NOTIFY_SERVER), BM_GETCHECK, 0, 0) == BST_CHECKED; g_settings.soundStyle = static_cast<int>(SendMessageW(GetDlgItem(window, ID_NOTIFY_SOUND), CB_GETCURSEL, 0, 0)); g_settings.theme = static_cast<int>(SendMessageW(GetDlgItem(window, ID_THEME_COMBO), CB_GETCURSEL, 0, 0)); g_settings.showTaskbarIcon = showTaskbarIcon; g_settings.githubRepo = githubRepo; g_settings.autoUpdate = autoUpdate;
+                g_settings.servers = g_draftServers; g_settings.korean = korean; g_settings.refreshMs = refreshMs; g_settings.notificationsEnabled = SendMessageW(GetDlgItem(window, ID_NOTIFY_ENABLED), BM_GETCHECK, 0, 0) == BST_CHECKED; g_settings.serverStatusNotifications = SendMessageW(GetDlgItem(window, ID_NOTIFY_SERVER), BM_GETCHECK, 0, 0) == BST_CHECKED; g_settings.soundStyle = static_cast<int>(SendMessageW(GetDlgItem(window, ID_NOTIFY_SOUND), CB_GETCURSEL, 0, 0)); g_settings.theme = static_cast<int>(SendMessageW(GetDlgItem(window, ID_THEME_COMBO), CB_GETCURSEL, 0, 0)); g_settings.showTaskbarIcon = showTaskbarIcon;
                 g_statuses = std::move(preservedStatuses); g_playerSessions = std::move(preservedSessions); g_playersExpanded = std::move(preservedPlayersExpanded); g_leftPlayersExpanded = std::move(preservedLeftExpanded); g_receivedInitialSample = std::move(preservedInitialSamples); g_receivedInitialServerStatus = std::move(preservedInitialStatuses); g_forgeProbeCompleted = std::move(preservedForgeCompleted); g_consecutiveInvalidResponses = std::move(preservedInvalidResponses);
             }
             saveSettings();
@@ -1569,10 +1557,21 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                     // Keep the last accepted value until the same server returns it five times in a row.
                     const bool acceptStatus = !invalidResponse || g_consecutiveInvalidResponses[i] >= 5;
                     if (acceptStatus) {
+                        const bool hadInitialStatus = g_receivedInitialServerStatus[i];
                         const bool wasOnline = i < g_statuses.size() && g_statuses[i].online;
-                        if (g_receivedInitialServerStatus[i] && g_settings.notificationsEnabled && g_settings.serverStatusNotifications && wasOnline != result->status.online) {
+                        if (hadInitialStatus && g_settings.notificationsEnabled && g_settings.serverStatusNotifications && wasOnline != result->status.online) {
                             const std::string text = g_settings.servers[i].name + (result->status.online ? " 서버가 온라인 상태가 되었습니다." : " 서버가 오프라인 상태가 되었습니다.");
                             PostMessageW(window, WM_TRACKED_JOIN, 0, reinterpret_cast<LPARAM>(new std::wstring(toWide(text))));
+                        }
+                        if (!hadInitialStatus) {
+                            result->status.stateSince = std::time(nullptr);
+                            result->status.stateObservedAtStartup = true;
+                        } else if (wasOnline != result->status.online) {
+                            result->status.stateSince = std::time(nullptr);
+                            result->status.stateObservedAtStartup = false;
+                        } else if (i < g_statuses.size()) {
+                            result->status.stateSince = g_statuses[i].stateSince;
+                            result->status.stateObservedAtStartup = g_statuses[i].stateObservedAtStartup;
                         }
                         g_receivedInitialServerStatus[i] = true;
                         if (!result->status.online) g_forgeProbeCompleted[i] = false;
@@ -1641,7 +1640,7 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (point.y >= client.bottom - 7) return HTBOTTOM;
         // The settings button is inside the title area, but it must receive a
         // normal client click instead of being treated as a drag operation.
-        if (point.x >= client.right - 165 && point.y < kHeaderHeight) return HTCLIENT;
+        if (point.x >= client.right - (g_updateAvailable ? 249 : 165) && point.y < kHeaderHeight) return HTCLIENT;
         return point.y < kHeaderHeight ? HTCAPTION : HTCLIENT;
     }
     if (message == WM_LBUTTONUP) {
@@ -1656,6 +1655,11 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             g_compactMode = !g_compactMode;
             SetWindowPos(window, HWND_TOPMOST, 0, 0, desiredOverlayWidth(), desiredOverlayHeight(), SWP_NOMOVE | SWP_NOACTIVATE);
             InvalidateRect(window, nullptr, TRUE);
+            return 0;
+        }
+        if (g_updateAvailable && clickX >= client.right - 244 && clickX < client.right - 168 && clickY < kHeaderHeight) {
+            const wchar_t* url = g_updateReleaseUrl.empty() ? kLatestReleaseUrl : g_updateReleaseUrl.c_str();
+            ShellExecuteW(window, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
         }
         if (clickX >= client.right - 165 && clickX < client.right - 74 && clickY < kHeaderHeight && !g_settingsWindow) {
@@ -1741,17 +1745,13 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
     if (message == WM_UPDATE_RESULT) {
         UpdateResult* result = reinterpret_cast<UpdateResult*>(lParam);
         if (result) {
-            g_notificationText = result->message;
-            g_notificationVisible = true;
-            if (IsWindow(g_settingsWindow)) SetWindowTextW(GetDlgItem(g_settingsWindow, ID_UPDATE_STATUS), result->message.c_str());
-            SetWindowPos(window, HWND_TOPMOST, 0, 0, desiredOverlayWidth(), desiredOverlayHeight(), SWP_NOMOVE | SWP_NOACTIVATE);
+            g_updateAvailable = result->updateAvailable;
+            g_updateReleaseUrl = result->releaseUrl;
             InvalidateRect(window, nullptr, TRUE);
-            if (result->restartForInstall) SetTimer(window, 77, 2500, nullptr);
             delete result;
         }
         return 0;
     }
-    if (message == WM_TIMER && wParam == 77) { KillTimer(window, 77); DestroyWindow(window); return 0; }
     if (message == WM_TRACKED_JOIN) {
         std::wstring* notice = reinterpret_cast<std::wstring*>(lParam);
         g_notificationText = notice ? *notice : L"추적 사용자가 접속했습니다.";
@@ -1767,10 +1767,21 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         delete notice;
         return 0;
     }
+    if (message == WM_TIMER && wParam == kStateClockTimerId) {
+        // Status durations use the local system clock and repaint independently
+        // from server polling. This does not request or perform network I/O.
+        InvalidateRect(window, nullptr, FALSE);
+        return 0;
+    }
     if (message == WM_STATUS_UPDATED) { InvalidateRect(window, nullptr, TRUE); return 0; }
     if (message == WM_PAINT) {
-        PAINTSTRUCT ps{}; HDC dc = BeginPaint(window, &ps);
+        PAINTSTRUCT ps{}; HDC paintDc = BeginPaint(window, &ps);
         RECT client{}; GetClientRect(window, &client);
+        HDC memoryDc = CreateCompatibleDC(paintDc);
+        HBITMAP frameBitmap = CreateCompatibleBitmap(paintDc, std::max(1L, client.right - client.left), std::max(1L, client.bottom - client.top));
+        const bool buffered = memoryDc != nullptr && frameBitmap != nullptr;
+        HGDIOBJ previousBitmap = buffered ? SelectObject(memoryDc, frameBitmap) : nullptr;
+        HDC dc = buffered ? memoryDc : paintDc;
         Settings settings; std::vector<Status> statuses; std::vector<std::map<std::string, PlayerSession>> sessions;
         { std::lock_guard<std::mutex> lock(g_dataMutex); settings = g_settings; statuses = g_statuses; sessions = g_playerSessions; }
         const bool lightTheme = settings.theme == 1;
@@ -1779,7 +1790,14 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         const COLORREF primaryText = lightTheme ? RGB(35, 42, 55) : RGB(225, 230, 242);
         const COLORREF buttonColor = lightTheme ? RGB(210, 222, 240) : RGB(48, 60, 83);
         HBRUSH background = CreateSolidBrush(backgroundColor); FillRect(dc, &client, background); DeleteObject(background);
-        drawText(dc, g_compactMode ? (settings.korean ? L"서버 추적기" : L"SERVER TRACKER") : (settings.korean ? L"마인크래프트 서버 추적기" : L"MINECRAFT SERVER TRACKER"), 18, 11, client.right - 190, 22, 16, primaryText, true);
+        drawText(dc, g_compactMode ? (settings.korean ? L"서버 추적기" : L"SERVER TRACKER") : (settings.korean ? L"마인크래프트 서버 추적기" : L"MINECRAFT SERVER TRACKER"), 18, 11, client.right - (g_updateAvailable ? 270 : 190), 22, 16, primaryText, true);
+        if (g_updateAvailable) {
+            HBRUSH updateBrush = CreateSolidBrush(lightTheme ? RGB(168, 215, 185) : RGB(42, 112, 77));
+            RECT updateButton{client.right - 244, 7, client.right - 168, 35};
+            FillRect(dc, &updateButton, updateBrush);
+            DeleteObject(updateBrush);
+            drawText(dc, settings.korean ? L"업데이트" : L"Update", client.right - 237, 13, 64, 18, 12, primaryText, true);
+        }
         HBRUSH buttonBrush = CreateSolidBrush(buttonColor); RECT button{client.right - 160, 7, client.right - 76, 35}; FillRect(dc, &button, buttonBrush);
         drawText(dc, settings.korean ? L"설정" : L"Settings", client.right - 150, 13, 68, 18, 13, primaryText, true);
         RECT compactButton{client.right - 70, 7, client.right - 42, 35}; FillRect(dc, &compactButton, buttonBrush); DeleteObject(buttonBrush);
@@ -1791,23 +1809,30 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             const Server& server = settings.servers[i];
             const Status status = i < statuses.size() ? statuses[i] : Status{};
             const int height = cardHeight(i, status.samplePlayers.size());
-            const COLORREF accent = status.online ? RGB(65, 220, 135) : RGB(245, 90, 100);
+            const COLORREF accent = status.estimatedOnline ? RGB(242, 158, 62) : (status.online ? RGB(65, 220, 135) : RGB(245, 90, 100));
+            const wchar_t* stateLabel = status.estimatedOnline
+                ? (settings.korean ? L"온라인(추정)" : L"ONLINE (EST.)")
+                : (status.online ? (settings.korean ? L"온라인" : L"ONLINE") : (settings.korean ? L"오프라인" : L"OFFLINE"));
             HBRUSH card = CreateSolidBrush(cardColor); RECT cardArea{10, y + 3, client.right - 10, y + height - 5}; FillRect(dc, &cardArea, card); DeleteObject(card);
             HBRUSH marker = CreateSolidBrush(accent); RECT markerArea{10, y + 3, 15, y + height - 5}; FillRect(dc, &markerArea, marker); DeleteObject(marker);
             if (g_compactMode) {
-                drawText(dc, toWide(server.name), 24, y + 11, client.right - 205, 20, 14, primaryText, true);
-                drawText(dc, status.online ? (settings.korean ? L"온라인" : L"ONLINE") : (settings.korean ? L"오프라인" : L"OFFLINE"), client.right - 170, y + 11, 82, 20, 12, accent, true);
+                drawText(dc, toWide(server.name), 24, y + 11, client.right - 225, 20, 14, primaryText, true);
+                drawText(dc, stateLabel, client.right - 190, y + 11, 102, 20, status.estimatedOnline ? 10 : 12, accent, true);
                 drawText(dc, toWide(std::to_string(status.players) + "/" + std::to_string(status.maximum)), client.right - 82, y + 11, 62, 20, 13, primaryText, true);
                 y += height;
                 continue;
             }
             drawPng(dc, status.faviconPng, 25, y + 16, 52, 52);
             drawText(dc, toWide(server.name), 88, y + 13, client.right - 215, 22, 17, primaryText, true);
-            drawText(dc, status.online ? (settings.korean ? L"온라인" : L"ONLINE") : (settings.korean ? L"오프라인" : L"OFFLINE"), client.right - 105, y + 15, 78, 20, 13, accent, true);
+            drawText(dc, stateLabel, client.right - 120, y + 15, 94, 20, status.estimatedOnline ? 11 : 13, accent, true);
             drawText(dc, toWide(server.host + ":" + std::to_string(server.port)), 88, y + 38, client.right - 115, 18, 12, RGB(155, 170, 190));
             if (status.online) {
                 drawText(dc, toWide(status.motd), 88, y + 58, client.right - 115, 20, 13, RGB(220, 225, 235));
-                drawText(dc, toWide(std::to_string(status.players) + "/" + std::to_string(status.maximum) + (settings.korean ? "명 | " : " players | ") + std::to_string(status.pingMs) + " ms"), 88, y + 82, 190, 18, 13, RGB(175, 210, 195));
+                const std::wstring onlineDuration = status.stateSince > 0 ? durationText(status.stateSince) : L"0h 0m 0s";
+                const std::wstring onlinePrefix = status.stateObservedAtStartup
+                    ? (settings.korean ? L"온라인 확인 시간: " : L"Online observed: ")
+                    : (settings.korean ? L"온라인 시간: " : L"Online for: ");
+                drawText(dc, toWide(std::to_string(status.players) + "/" + std::to_string(status.maximum) + (settings.korean ? "명 | " : " players | ") + std::to_string(status.pingMs) + " ms") + L" | " + onlinePrefix + onlineDuration, 88, y + 82, client.right - 116, 18, 11, status.estimatedOnline ? RGB(242, 158, 62) : RGB(175, 210, 195));
                 const std::string unknown = settings.korean ? "알 수 없음" : "Unknown";
                 const std::string loading = settings.korean ? "불러오는 중..." : "Loading...";
                 const std::string version = status.serverVersion.empty() ? unknown : status.serverVersion;
@@ -1846,7 +1871,14 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
                     const int historyY = leftY + 28 + shownOffline * 34;
                     drawText(dc, toWide((settings.korean ? "과거 접속 기록 (" : "Permanent history (") + std::to_string(history.size()) + (settings.korean ? ") - 클릭" : ") - click")), 32, historyY, 300, 22, 13, RGB(145, 180, 215), true);
                 }
-            } else drawText(dc, toWide(status.detail), 88, y + 65, client.right - 115, 24, 14, RGB(235, 180, 185));
+            } else {
+                drawText(dc, toWide(status.detail), 88, y + 60, client.right - 115, 22, 14, RGB(235, 180, 185));
+                const std::wstring offlineDuration = status.stateSince > 0 ? durationText(status.stateSince) : L"0h 0m 0s";
+                const std::wstring offlineText = status.stateObservedAtStartup
+                    ? (settings.korean ? L"앱 실행 이전부터 오프라인 · 확인 시간: " : L"Offline before app start · observed: ") + offlineDuration
+                    : (settings.korean ? L"오프라인 시간: " : L"Offline for: ") + offlineDuration;
+                drawText(dc, offlineText, 88, y + 86, client.right - 115, 20, 11, RGB(215, 145, 105));
+            }
             y += height;
         }
         if (g_notificationVisible) {
@@ -1858,10 +1890,16 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             drawText(dc, g_notificationText, 82, y + 12, client.right - 145, 22, 14, RGB(245, 248, 255));
             drawText(dc, L"X", client.right - 34, y + 12, 18, 20, 15, RGB(255, 235, 240), true);
         }
+        if (buffered) {
+            BitBlt(paintDc, 0, 0, client.right - client.left, client.bottom - client.top, memoryDc, 0, 0, SRCCOPY);
+            SelectObject(memoryDc, previousBitmap);
+        }
+        if (frameBitmap) DeleteObject(frameBitmap);
+        if (memoryDc) DeleteDC(memoryDc);
         EndPaint(window, &ps);
         return 0;
     }
-    if (message == WM_DESTROY) { g_running = false; PostQuitMessage(0); return 0; }
+    if (message == WM_DESTROY) { KillTimer(window, kStateClockTimerId); g_running = false; PostQuitMessage(0); return 0; }
     return DefWindowProcW(window, message, wParam, lParam);
 }
 
@@ -1896,11 +1934,12 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     const int height = desiredOverlayHeight();
     const DWORD overlayExtendedStyle = WS_EX_TOPMOST | WS_EX_LAYERED | (g_settings.showTaskbarIcon ? WS_EX_APPWINDOW : WS_EX_TOOLWINDOW);
     g_overlay = CreateWindowExW(overlayExtendedStyle, windowClass.lpszClassName, L"Minecraft Server Overlay", WS_POPUP | WS_THICKFRAME | WS_VISIBLE, g_settings.x, g_settings.y, kOverlayWidth, height, nullptr, nullptr, instance, nullptr);
+    SetTimer(g_overlay, kStateClockTimerId, 1000, nullptr);
     SendMessageW(g_overlay, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(windowClass.hIcon));
     SendMessageW(g_overlay, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(windowClass.hIcon));
     SetLayeredWindowAttributes(g_overlay, 0, static_cast<BYTE>(g_settings.opacity), LWA_ALPHA);
     RegisterHotKey(g_overlay, 2, 0, VK_F5);
-    if (g_settings.autoUpdate && !g_settings.githubRepo.empty()) startGitHubUpdate(g_settings.githubRepo);
+    startGitHubUpdateCheck();
 
     std::thread worker([] {
         while (g_running) {
@@ -1911,6 +1950,21 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
                 std::vector<std::thread> jobs;
                 for (size_t i = 0; i < snapshot.servers.size(); ++i) jobs.emplace_back([&found, &snapshot, i] {
                     Status result = queryServer(snapshot.servers[i]);
+                    // A status-ping timeout can be momentary even while the server
+                    // process is still accepting TCP connections. In that case,
+                    // preserve the last complete online card instead of flashing
+                    // an offline state and clearing the player/session display.
+                    if (!result.online && !result.endpointReachable) result.endpointReachable = isServerPortReachable(snapshot.servers[i]);
+                    if (!result.online && result.endpointReachable) {
+                        std::lock_guard<std::mutex> lock(g_dataMutex);
+                        if (i < g_statuses.size() && i < g_settings.servers.size()
+                            && g_settings.servers[i].host == snapshot.servers[i].host
+                            && g_settings.servers[i].port == snapshot.servers[i].port
+                            && g_statuses[i].online) {
+                            result = g_statuses[i];
+                            result.estimatedOnline = true;
+                        }
+                    }
                     found[i] = result;
                     if (IsWindow(g_overlay)) PostMessageW(g_overlay, WM_SERVER_BASIC_RESULT, 0, reinterpret_cast<LPARAM>(new BasicServerResult{i, snapshot.servers[i], std::move(result)}));
 
