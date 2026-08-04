@@ -1,0 +1,13 @@
+/.vscode/
+/build/
+/release/
+/distribution/
+/*.exe
+/*.obj
+/*.res
+/*.pdb
+/config.ini
+*.user
+*.suo
+*.VC.db
+*.VC.VC.opendb
