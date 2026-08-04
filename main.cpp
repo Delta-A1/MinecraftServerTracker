@@ -125,6 +125,7 @@ struct UpdateResult {
     std::wstring message;
     bool updateAvailable = false;
     std::wstring releaseUrl;
+    std::wstring version;
 };
 
 struct Status {
@@ -201,6 +202,7 @@ std::atomic_bool g_refreshRequested(true);
 std::atomic_bool g_updateChecking(false);
 bool g_updateAvailable = false;
 std::wstring g_updateReleaseUrl;
+bool g_updateNotificationShown = false;
 HWND g_overlay = nullptr;
 HWND g_settingsWindow = nullptr;
 std::vector<Server> g_draftServers;
@@ -738,7 +740,7 @@ bool isNewerVersion(const std::string& candidate) {
 void startGitHubUpdateCheck() {
     if (g_updateChecking.exchange(true)) return;
     std::thread([] {
-        auto finish = [](const std::wstring& message, bool available = false, const std::wstring& url = L"") { g_updateChecking = false; if (IsWindow(g_overlay)) PostMessageW(g_overlay, WM_UPDATE_RESULT, 0, reinterpret_cast<LPARAM>(new UpdateResult{message, available, url})); };
+        auto finish = [](const std::wstring& message, bool available = false, const std::wstring& url = L"", const std::wstring& version = L"") { g_updateChecking = false; if (IsWindow(g_overlay)) PostMessageW(g_overlay, WM_UPDATE_RESULT, 0, reinterpret_cast<LPARAM>(new UpdateResult{message, available, url, version})); };
         const std::wstring api = L"https://api.github.com/repos/Delta-A1/MinecraftServerTracker/releases/latest";
         const std::vector<unsigned char> response = downloadTextUrl(api, L"Accept: application/vnd.github+json\r\nX-GitHub-Api-Version: 2022-11-28\r\n");
         if (response.empty()) { finish(L"GitHub 릴리스 정보를 가져오지 못했습니다."); return; }
@@ -746,7 +748,7 @@ void startGitHubUpdateCheck() {
         if (tag.empty()) { finish(L"최신 릴리스 버전을 확인할 수 없습니다."); return; }
         if (!isNewerVersion(tag)) { finish(L"현재 최신 버전을 사용하고 있습니다. (" + toWide(tag) + L")"); return; }
         const std::string releaseUrl = jsonString(json, "html_url");
-        finish(L"새 버전을 사용할 수 있습니다. (" + toWide(tag) + L")", true, releaseUrl.empty() ? kLatestReleaseUrl : toWide(releaseUrl));
+        finish(L"새 버전을 사용할 수 있습니다. (" + toWide(tag) + L")", true, releaseUrl.empty() ? kLatestReleaseUrl : toWide(releaseUrl), toWide(tag));
     }).detach();
 }
 
@@ -1414,7 +1416,7 @@ LRESULT CALLBACK settingsProc(HWND window, UINT message, WPARAM wParam, LPARAM l
         HWND showTaskbarIcon = CreateWindowW(L"BUTTON", localize(L"작업 표시줄에 아이콘 표시", L"Show icon on the taskbar"), WS_CHILD | BS_AUTOCHECKBOX, 25, 145, 300, 24, window, reinterpret_cast<HMENU>(ID_SHOW_TASKBAR_ICON), nullptr, nullptr);
         CreateWindowW(L"STATIC", localize(L"크레딧", L"Credits"), WS_CHILD, 25, 70, 380, 26, window, reinterpret_cast<HMENU>(ID_CREDITS_TITLE), nullptr, nullptr);
         CreateWindowW(L"STATIC", L"Delta Technology 제작\r\n마인크래프트 서버 추적기\r\n공개판 v1.1.0\r\n\r\n히어로 레드와 불꽃단 여러분께\r\n무한한 감사를 표합니다.", WS_CHILD | SS_LEFT, 25, 108, 380, 140, window, reinterpret_cast<HMENU>(ID_CREDITS_TEXT), nullptr, nullptr);
-        CreateWindowW(L"STATIC", localize(L"현재 버전: 1.1.0\r\n새 버전이 있으면 메인 창에 업데이트 버튼이 표시됩니다.", L"Current version: 1.1.0\r\nAn Update button appears in the main window when a new release is available."), WS_CHILD, 25, 260, 390, 60, window, reinterpret_cast<HMENU>(ID_UPDATE_INFO), nullptr, nullptr);
+        CreateWindowW(L"STATIC", localize(L"현재 버전: 1.1.0\r\n새 버전이 있으면 메인 창의 설정 버튼 왼쪽에 업데이트 버튼이 표시됩니다.", L"Current version: 1.1.0\r\nAn Update button appears to the left of Settings when a new release is available."), WS_CHILD, 25, 260, 390, 60, window, reinterpret_cast<HMENU>(ID_UPDATE_INFO), nullptr, nullptr);
         { std::lock_guard<std::mutex> lock(g_dataMutex); SendMessageW(enabled, BM_SETCHECK, g_settings.notificationsEnabled ? BST_CHECKED : BST_UNCHECKED, 0); SendMessageW(serverAlert, BM_SETCHECK, g_settings.serverStatusNotifications ? BST_CHECKED : BST_UNCHECKED, 0); SendMessageW(sound, CB_SETCURSEL, g_settings.soundStyle, 0); setControlText(refresh, std::to_string(g_settings.refreshMs)); SendMessageW(theme, CB_SETCURSEL, g_settings.theme, 0); SendMessageW(showTaskbarIcon, BM_SETCHECK, g_settings.showTaskbarIcon ? BST_CHECKED : BST_UNCHECKED, 0); g_settingsThemePreview = g_settings.theme; }
         CreateWindowW(L"BUTTON", localize(L"저장", L"Save"), WS_CHILD | WS_VISIBLE, 330, 415, 95, 28, window, reinterpret_cast<HMENU>(ID_SAVE), nullptr, nullptr);
         refreshDraftList(window);
@@ -1640,7 +1642,7 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (point.y >= client.bottom - 7) return HTBOTTOM;
         // The settings button is inside the title area, but it must receive a
         // normal client click instead of being treated as a drag operation.
-        if (point.x >= client.right - (g_updateAvailable ? 249 : 165) && point.y < kHeaderHeight) return HTCLIENT;
+        if (point.x >= client.right - (g_updateAvailable ? 201 : 165) && point.y < kHeaderHeight) return HTCLIENT;
         return point.y < kHeaderHeight ? HTCAPTION : HTCLIENT;
     }
     if (message == WM_LBUTTONUP) {
@@ -1657,7 +1659,7 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
             InvalidateRect(window, nullptr, TRUE);
             return 0;
         }
-        if (g_updateAvailable && clickX >= client.right - 244 && clickX < client.right - 168 && clickY < kHeaderHeight) {
+        if (g_updateAvailable && clickX >= client.right - 196 && clickX < client.right - 168 && clickY >= 7 && clickY < 35) {
             const wchar_t* url = g_updateReleaseUrl.empty() ? kLatestReleaseUrl : g_updateReleaseUrl.c_str();
             ShellExecuteW(window, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
             return 0;
@@ -1747,6 +1749,14 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         if (result) {
             g_updateAvailable = result->updateAvailable;
             g_updateReleaseUrl = result->releaseUrl;
+            if (result->updateAvailable && !g_updateNotificationShown) {
+                bool korean = true;
+                { std::lock_guard<std::mutex> lock(g_dataMutex); korean = g_settings.korean; }
+                const std::wstring version = result->version.empty() ? L"" : L" (" + result->version + L")";
+                const std::wstring text = (korean ? L"새로운 업데이트가 있습니다." : L"A new update is available.") + version;
+                g_updateNotificationShown = true;
+                PostMessageW(window, WM_TRACKED_JOIN, 0, reinterpret_cast<LPARAM>(new std::wstring(text)));
+            }
             InvalidateRect(window, nullptr, TRUE);
             delete result;
         }
@@ -1790,13 +1800,22 @@ LRESULT CALLBACK overlayProc(HWND window, UINT message, WPARAM wParam, LPARAM lP
         const COLORREF primaryText = lightTheme ? RGB(35, 42, 55) : RGB(225, 230, 242);
         const COLORREF buttonColor = lightTheme ? RGB(210, 222, 240) : RGB(48, 60, 83);
         HBRUSH background = CreateSolidBrush(backgroundColor); FillRect(dc, &client, background); DeleteObject(background);
-        drawText(dc, g_compactMode ? (settings.korean ? L"서버 추적기" : L"SERVER TRACKER") : (settings.korean ? L"마인크래프트 서버 추적기" : L"MINECRAFT SERVER TRACKER"), 18, 11, client.right - (g_updateAvailable ? 270 : 190), 22, 16, primaryText, true);
+        drawText(dc, g_compactMode ? (settings.korean ? L"서버 추적기" : L"SERVER TRACKER") : (settings.korean ? L"마인크래프트 서버 추적기" : L"MINECRAFT SERVER TRACKER"), 18, 11, client.right - (g_updateAvailable ? 222 : 190), 22, 16, primaryText, true);
         if (g_updateAvailable) {
             HBRUSH updateBrush = CreateSolidBrush(lightTheme ? RGB(168, 215, 185) : RGB(42, 112, 77));
-            RECT updateButton{client.right - 244, 7, client.right - 168, 35};
+            RECT updateButton{client.right - 196, 7, client.right - 168, 35};
             FillRect(dc, &updateButton, updateBrush);
             DeleteObject(updateBrush);
-            drawText(dc, settings.korean ? L"업데이트" : L"Update", client.right - 237, 13, 64, 18, 12, primaryText, true);
+            // Download icon: a downward arrow over a short tray. Drawing it
+            // with GDI avoids font/encoding differences between languages.
+            HPEN updatePen = CreatePen(PS_SOLID, 2, primaryText);
+            HPEN previousPen = static_cast<HPEN>(SelectObject(dc, updatePen));
+            const int centerX = client.right - 182;
+            MoveToEx(dc, centerX, 13, nullptr); LineTo(dc, centerX, 25);
+            MoveToEx(dc, centerX - 5, 20, nullptr); LineTo(dc, centerX, 25); LineTo(dc, centerX + 5, 20);
+            MoveToEx(dc, centerX - 7, 29, nullptr); LineTo(dc, centerX + 7, 29);
+            SelectObject(dc, previousPen);
+            DeleteObject(updatePen);
         }
         HBRUSH buttonBrush = CreateSolidBrush(buttonColor); RECT button{client.right - 160, 7, client.right - 76, 35}; FillRect(dc, &button, buttonBrush);
         drawText(dc, settings.korean ? L"설정" : L"Settings", client.right - 150, 13, 68, 18, 13, primaryText, true);

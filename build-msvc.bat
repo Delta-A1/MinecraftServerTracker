@@ -32,8 +32,10 @@ if not exist "%RCEXE%" (
 )
 
 if not exist "release" mkdir "release"
+set "OUTPUT_EXE=release\MinecraftServerTracker.exe"
+if /i "%~1"=="test" set "OUTPUT_EXE=release\MinecraftServerTracker-update-square-test.exe"
 "%RCEXE%" /nologo /fo app_icon.res app_icon.rc
 if errorlevel 1 exit /b %errorlevel%
 
-cl /nologo /std:c++17 /EHsc /O2 /GL /MT /GS /sdl /guard:cf /DNDEBUG /DUNICODE /D_UNICODE /utf-8 /Fe:release\MinecraftServerTracker.exe main.cpp app_icon.res ws2_32.lib gdi32.lib user32.lib gdiplus.lib crypt32.lib ole32.lib winhttp.lib comctl32.lib shell32.lib propsys.lib shlwapi.lib uuid.lib runtimeobject.lib advapi32.lib /link /SUBSYSTEM:WINDOWS /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /CETCOMPAT /DEPENDENTLOADFLAG:0x800 /OPT:REF /OPT:ICF /RELEASE
+cl /nologo /std:c++17 /EHsc /O2 /GL /MT /GS /sdl /guard:cf /DNDEBUG /DUNICODE /D_UNICODE /utf-8 /Fe:%OUTPUT_EXE% main.cpp app_icon.res ws2_32.lib gdi32.lib user32.lib gdiplus.lib crypt32.lib ole32.lib winhttp.lib comctl32.lib shell32.lib propsys.lib shlwapi.lib uuid.lib runtimeobject.lib advapi32.lib /link /SUBSYSTEM:WINDOWS /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT /guard:cf /CETCOMPAT /DEPENDENTLOADFLAG:0x800 /OPT:REF /OPT:ICF /RELEASE
 exit /b %errorlevel%
